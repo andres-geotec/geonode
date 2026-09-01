@@ -14,14 +14,17 @@ from pathlib import Path
 from geonode.assets.handlers import asset_handler_registry, AssetHandlerInterface, AssetDownloadHandlerInterface
 from geonode.assets.models import LocalAsset
 from geonode.storage.manager import FileSystemStorageManager, StorageManager
-from geonode.storage.minio import MinioStorageManager
+from geonode.storage.manager import storage_manager as upload_storage_manager
 from geonode.utils import build_absolute_uri, mkdtemp
 
 logger = logging.getLogger(__name__)
 
+# LocalAsset data always ends up on local disk (under ASSETS_ROOT, expected to be a
+# shared/persistent volume across app/worker containers). The raw upload itself may
+# instead live on a remote backend (e.g. S3/Minio) via `upload_storage_manager`: see
+# `_materialize_remote_dir` below for how the two are reconciled.
 _asset_storage_manager = StorageManager(
-    #concrete_storage_manager=FileSystemStorageManager(location=os.path.dirname(settings.ASSETS_ROOT))
-    concrete_storage_manager=MinioStorageManager()
+    concrete_storage_manager=FileSystemStorageManager(location=os.path.dirname(settings.ASSETS_ROOT))
 )
 
 # extensions served as an attachment (download) instead of rendered inline
@@ -148,7 +151,12 @@ class LocalAssetHandler(AssetHandlerInterface):
             # https://docs.djangoproject.com/en/3.2/ref/settings/#file-upload-directory-permissions
             os.chmod(new_path, settings.FILE_UPLOAD_DIRECTORY_PERMISSIONS)
 
-        shutil.copytree(source_dir, new_path, dirs_exist_ok=True)
+        if os.path.isdir(source_dir):
+            shutil.copytree(source_dir, new_path, dirs_exist_ok=True)
+        else:
+            # source_dir isn't on the local filesystem: it's a key/prefix on the
+            # (possibly remote) storage backend used for the raw upload
+            self._materialize_remote_dir(source_dir, new_path)
 
         # fixing in case the permissions on the newly clonsed files:
         if settings.FILE_UPLOAD_PERMISSIONS is not None:
@@ -156,6 +164,32 @@ class LocalAssetHandler(AssetHandlerInterface):
                 os.chmod(os.path.join(new_path, _file), settings.FILE_UPLOAD_PERMISSIONS)
 
         return new_path
+
+    @staticmethod
+    def _materialize_remote_dir(remote_dir, local_dir):
+        """
+        Download every object stored under `remote_dir` (a key/prefix on the upload
+        storage backend, e.g. S3/Minio) into `local_dir` on the local filesystem.
+        """
+        try:
+            _dirs, _files = upload_storage_manager.listdir(remote_dir)
+        except Exception as e:
+            raise FileNotFoundError(f"Source '{remote_dir}' was not found locally nor on the upload storage") from e
+
+        if not _files and not _dirs:
+            raise FileNotFoundError(f"No files found under '{remote_dir}' on the upload storage")
+
+        for fname in _files:
+            key = f"{remote_dir.rstrip('/')}/{fname}"
+            dest = os.path.join(local_dir, fname)
+            logger.info(f"Materializing remote file '{key}' into '{dest}'")
+            with upload_storage_manager.open(key, "rb") as src, open(dest, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+
+        for dname in _dirs:
+            sub_local = os.path.join(local_dir, dname)
+            os.makedirs(sub_local, exist_ok=True)
+            LocalAssetHandler._materialize_remote_dir(f"{remote_dir.rstrip('/')}/{dname}", sub_local)
 
     def clone(self, source: LocalAsset) -> LocalAsset:
         # get a new asset instance to be edited and stored back
