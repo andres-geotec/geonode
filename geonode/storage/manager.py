@@ -107,6 +107,10 @@ class StorageManagerInterface(metaclass=ABCMeta):
         pass
 
     @abstractmethod
+    def get_modified_time(self, name):
+        pass
+
+    @abstractmethod
     def generate_filename(self, filename):
         pass
 
@@ -163,6 +167,9 @@ class StorageManager(StorageManagerInterface):
 
     def size(self, name):
         return self._concrete_storage_manager.size(name)
+
+    def get_modified_time(self, name):
+        return self._concrete_storage_manager.get_modified_time(name)
 
     def url(self, name):
         return self._concrete_storage_manager.url(name)
@@ -307,6 +314,9 @@ class FileSystemStorageManager(StorageManagerInterface):
     def size(self, name):
         return self._fsm.size(name)
 
+    def get_modified_time(self, name):
+        return self._fsm.get_modified_time(name)
+
     def url(self, name):
         return self._fsm.url(name)
 
@@ -382,6 +392,9 @@ class MinioStorageManager(StorageManagerInterface):
 
     def size(self, name):
         return self._aws.size(name)
+
+    def get_modified_time(self, name):
+        return self._aws.get_modified_time(name)
 
     def generate_filename(self, filename):
         return self._aws.generate_filename(filename)
